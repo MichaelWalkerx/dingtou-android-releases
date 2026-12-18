@@ -1,0 +1,53 @@
+name: Publish signed Android update
+
+on:
+  push:
+    branches: ['publish/v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-apk
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'MichaelWalkerx/dingtou-android-releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Verify update and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#publish/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          apk=dingtou-android.apk
+          hash=$(sha256sum "$apk" | cut -d' ' -f1)
+          jq -e --arg tag "$tag" --arg hash "$hash" --arg apk "$apk" --argjson size "$(stat -c%s "$apk")" '
+            .channel=="release" and .apkAsset==$apk and .sha256==$hash and .size==$size and
+            .minSdk==24 and ("v"+.versionName)==$tag and
+            (.versionCode | type=="number" and .>2 and floor==.) and
+            (.releaseNotes | type=="string")' update.json >/dev/null
+          previous=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          if [[ -n "$previous" ]]; then
+            gh release download "$previous" -p update.json -O "$RUNNER_TEMP/previous.json"
+            jq -e --slurpfile old "$RUNNER_TEMP/previous.json" '.versionCode > $old[0].versionCode' update.json >/dev/null
+          fi
+          notes="$RUNNER_TEMP/notes.md"
+          jq -r '.releaseNotes' update.json > "$notes"
+          printf '\nAPK SHA-256 `%s`\n' "$hash" >> "$notes"
+          if existing=$(gh release view "$tag" --json isDraft); then
+            jq -e '.isDraft' <<< "$existing" >/dev/null
+            gh release upload "$tag" "$apk" update.json --clobber
+          else
+            gh release create "$tag" "$apk" update.json --draft --target main \
+              --title "定投助手 $tag" --notes-file "$notes"
+          fi
+          gh release edit "$tag" --notes-file "$notes" --draft=false --latest
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
